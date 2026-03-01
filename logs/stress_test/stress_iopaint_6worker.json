@@ -1,0 +1,25 @@
+{
+  "config": {
+    "url": "http://localhost:8080/api/v1/inpaint",
+    "workers": 6,
+    "total_requests": 500,
+    "monitor_interval": 0.5
+  },
+  "metrics": {
+    "rps": 1.6512337933456362,
+    "success_rate": 1.0,
+    "latency": {
+      "p50": 3711.212485010037,
+      "p95": 4010.5414899881,
+      "p99": 4167.158758005826
+    }
+  },
+  "hardware": {
+    "cpu_mean": 35.5,
+    "cpu_max": 43.3,
+    "gpu_util_mean": 35.2,
+    "gpu_util_max": 66.0,
+    "gpu_vram_max_mb": 9392.3,
+    "sys_mem_max_pct": 20.6
+  }
+}
