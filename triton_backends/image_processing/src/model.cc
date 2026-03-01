@@ -49,7 +49,8 @@ private:
                      TRITONBACKEND_ModelInstance *triton_model_instance)
       : BackendModelInstance(model_state, triton_model_instance) {}
 
-  TRITONSERVER_Error *ProcessRequest(TRITONBACKEND_Request *request);
+  TRITONSERVER_Error *ProcessRequest(TRITONBACKEND_Request *request,
+                                     TRITONBACKEND_Response *response);
 };
 
 TRITONSERVER_Error *
@@ -70,29 +71,37 @@ ModelInstanceState::Create(ModelState *model_state,
 TRITONSERVER_Error *
 ModelInstanceState::Execute(std::vector<TRITONBACKEND_Request *> &requests) {
   for (auto &request : requests) {
-    auto err = ProcessRequest(request);
-
     TRITONBACKEND_Response *response = nullptr;
+    TRITONSERVER_Error *err = TRITONBACKEND_ResponseNew(&response, request);
+
+    if (err == nullptr) {
+      err = ProcessRequest(request, response);
+    }
+
+    // Always send the response if it was created, regardless of
+    // success/failure. ResponseSend consumes the response object, so no
+    // separate delete needed.
+    if (response != nullptr) {
+      LOG_IF_ERROR(TRITONBACKEND_ResponseSend(
+                       response, TRITONSERVER_RESPONSE_COMPLETE_FINAL, err),
+                   "failed sending response");
+    }
+
     if (err != nullptr) {
       LOG_MESSAGE(TRITONSERVER_LOG_ERROR, TRITONSERVER_ErrorMessage(err));
-      TRITONBACKEND_ResponseNew(&response, request);
-      if (response != nullptr) {
-        LOG_IF_ERROR(TRITONBACKEND_ResponseSend(
-                         response, TRITONSERVER_RESPONSE_COMPLETE_FINAL, err),
-                     "failed sending error response");
-      }
       TRITONSERVER_ErrorDelete(err);
     }
 
-    LOG_IF_ERROR(TRITONBACKEND_RequestRelease(
-                     request, TRITONSERVER_RESPONSE_COMPLETE_FINAL),
-                 "failed to release request");
+    LOG_IF_ERROR(
+        TRITONBACKEND_RequestRelease(request, TRITONSERVER_REQUEST_RELEASE_ALL),
+        "failed to release request");
   }
   return nullptr;
 }
 
 TRITONSERVER_Error *
-ModelInstanceState::ProcessRequest(TRITONBACKEND_Request *request) {
+ModelInstanceState::ProcessRequest(TRITONBACKEND_Request *request,
+                                   TRITONBACKEND_Response *response) {
   TRITONBACKEND_Input *image_input;
   TRITONBACKEND_Input *mask_input;
   RETURN_IF_ERROR(
@@ -115,15 +124,36 @@ ModelInstanceState::ProcessRequest(TRITONBACKEND_Request *request) {
                                             &msk_byte_size, &msk_memory_type,
                                             &msk_memory_type_id));
 
-  // Handle Triton STRING format (4-byte length prefix)
+  // --- Boundary checks for Triton STRING format (4-byte length prefix) ---
+  if (img_byte_size < 4) {
+    return TRITONSERVER_ErrorNew(
+        TRITONSERVER_ERROR_INVALID_ARG,
+        "IMAGE_RAW input too small: expected at least 4 bytes for string "
+        "length prefix");
+  }
   const char *img_ptr = reinterpret_cast<const char *>(image_buffer);
   uint32_t img_len = *(reinterpret_cast<const uint32_t *>(img_ptr));
+  if (static_cast<uint64_t>(img_len) + 4 > img_byte_size) {
+    return TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_INVALID_ARG,
+                                 "IMAGE_RAW string length exceeds buffer size");
+  }
   std::vector<uint8_t> img_bytes(img_ptr + 4, img_ptr + 4 + img_len);
 
+  if (msk_byte_size < 4) {
+    return TRITONSERVER_ErrorNew(
+        TRITONSERVER_ERROR_INVALID_ARG,
+        "MASK_RAW input too small: expected at least 4 bytes for string "
+        "length prefix");
+  }
   const char *msk_ptr = reinterpret_cast<const char *>(mask_buffer);
   uint32_t msk_len = *(reinterpret_cast<const uint32_t *>(msk_ptr));
+  if (static_cast<uint64_t>(msk_len) + 4 > msk_byte_size) {
+    return TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_INVALID_ARG,
+                                 "MASK_RAW string length exceeds buffer size");
+  }
   std::vector<uint8_t> msk_bytes(msk_ptr + 4, msk_ptr + 4 + msk_len);
 
+  // --- Preprocessing (exception-safe) ---
   lama_preproc::PreprocResult res;
   try {
     res = lama_preproc::preprocess(img_bytes, msk_bytes);
@@ -131,9 +161,7 @@ ModelInstanceState::ProcessRequest(TRITONBACKEND_Request *request) {
     return TRITONSERVER_ErrorNew(TRITONSERVER_ERROR_INTERNAL, e.what());
   }
 
-  TRITONBACKEND_Response *response;
-  RETURN_IF_ERROR(TRITONBACKEND_ResponseNew(&response, request));
-
+  // --- Populate response outputs ---
   // IMAGE_TENSOR
   TRITONBACKEND_Output *img_out;
   std::vector<int64_t> img_shape = {3, res.padded_h, res.padded_w};
@@ -173,9 +201,7 @@ ModelInstanceState::ProcessRequest(TRITONBACKEND_Request *request) {
       shape_out, &out_buffer, sizeof(shapes), &mem_type, &mem_id));
   std::memcpy(out_buffer, shapes, sizeof(shapes));
 
-  RETURN_IF_ERROR(TRITONBACKEND_ResponseSend(
-      response, TRITONSERVER_RESPONSE_COMPLETE_FINAL, nullptr));
-  return nullptr;
+  return nullptr; // Success — response will be sent by Execute()
 }
 
 extern "C" {
