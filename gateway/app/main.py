@@ -1,8 +1,8 @@
-"""FastAPI Gateway for lama-triton inference service.
+"""FastAPI Gateway for lama-triton inference service (ONNX Optimized).
 
 Provides two inpainting endpoints:
-- ``POST /api/v1/inpaint``            — IOPaint-compatible; Gateway handles all preprocessing.
-- ``POST /api/v1/inpaint/preprocessed`` — caller supplies pre-processed tensors; reduces Gateway CPU load.
+- ``POST /api/v1/inpaint``            — IOPaint-compatible; Gateway handles 512x512 Resizing.
+- ``POST /api/v1/inpaint/preprocessed`` — caller supplies pre-processed tensors.
 """
 
 import asyncio
@@ -25,14 +25,13 @@ from gateway.app.core.image_processing import (
 )
 from gateway.app.schemas.iopaint_schema import InpaintRequest, PreprocessedInpaintRequest
 
-app = FastAPI(title="Lama-Triton Gateway", version="1.0.0")
+app = FastAPI(title="Lama-Triton Gateway", version="2.1.0")
 
-# Triton configuration — read from environment so Docker Compose can override.
+# Triton configuration
 TRITON_URL = os.getenv("TRITON_URL", "localhost:8001")
-MODEL_NAME = os.getenv("TRITON_MODEL_NAME", "lama_pytorch")
+MODEL_NAME = os.getenv("TRITON_MODEL_NAME", "lama_onnx")
 
-# Thread-local Triton clients: each worker thread gets its own connection to
-# avoid the thread-local context conflicts inside tritonclient.grpc.
+# Thread-local Triton clients
 _thread_local = threading.local()
 
 
@@ -47,19 +46,7 @@ def _blocking_triton_infer(
     img_tensor: np.ndarray,
     mask_tensor: np.ndarray,
 ) -> np.ndarray:
-    """Send a synchronous inference request to Triton.
-
-    This function is intentionally synchronous and designed to be executed
-    inside ``asyncio.to_thread`` so it does not block the event loop.
-
-    Args:
-        img_tensor:  Float32 array of shape ``[1, 3, H, W]``, values in [0, 1].
-        mask_tensor: Float32 array of shape ``[1, 1, H, W]``, values in {0, 1}.
-
-    Returns:
-        Float32 output array of shape ``[1, 3, H, W]``.
-
-    """
+    """Send a synchronous inference request to Triton."""
     client = _get_triton_client()
 
     inputs = [
@@ -86,24 +73,8 @@ async def _run_inference(
     original_shape: tuple[int, int],
     request: Request,
 ) -> Response:
-    """Shared inference pipeline used by both endpoints.
-
-    Checks for client disconnects before and after the (potentially long)
-    Triton call to avoid wasting GPU resources on abandoned requests.
-
-    Args:
-        img_tensor:     Preprocessed image tensor ``[1, 3, H, W]``.
-        mask_tensor:    Preprocessed mask tensor ``[1, 1, H, W]``.
-        original_shape: ``(height, width)`` of the original image before padding.
-        request:        FastAPI request object for disconnect detection.
-
-    Returns:
-        HTTP response containing base64-encoded PNG result.
-
-    """
-    # Check before sending to Triton — saves GPU time if client already left.
+    """Shared inference pipeline."""
     if await request.is_disconnected():
-        # 499 = Client Closed Request (nginx convention)
         return Response(status_code=499)
 
     try:
@@ -116,7 +87,6 @@ async def _run_inference(
             content={"error": f"Triton inference failed: {exc}"},
         )
 
-    # Check again — skip encoding if client disconnected during inference.
     if await request.is_disconnected():
         return Response(status_code=499)
 
@@ -128,24 +98,14 @@ async def _run_inference(
 
 @app.post("/api/v1/inpaint")
 async def inpaint(req: InpaintRequest, request: Request) -> Response:
-    """IOPaint-compatible inpainting endpoint.
-
-    Accepts raw base64-encoded image and mask; performs full preprocessing
-    (decode → pad to mod-8 → normalize) on the Gateway side before
-    forwarding to Triton for inference.
-
-    For lower Gateway CPU usage, prefer ``/api/v1/inpaint/preprocessed``
-    and move the preprocessing to the upstream caller (image-toolbox).
-    """
+    """IOPaint-compatible inpainting endpoint."""
     t_start = time.monotonic()
 
-    # Preprocessing is CPU-bound; run in thread pool to avoid blocking
-    # the asyncio event loop while other requests are being handled.
     image_np = await asyncio.to_thread(decode_base64_to_image, req.image)
     mask_np = await asyncio.to_thread(decode_base64_to_mask, req.mask)
-    original_shape = image_np.shape[:2]
 
-    img_tensor, mask_tensor, _ = await asyncio.to_thread(pre_process, image_np, mask_np)
+    # pre_process now handles fixed 512x512 resizing
+    img_tensor, mask_tensor, original_shape = await asyncio.to_thread(pre_process, image_np, mask_np)
 
     response = await _run_inference(img_tensor, mask_tensor, original_shape, request)
 
@@ -156,32 +116,9 @@ async def inpaint(req: InpaintRequest, request: Request) -> Response:
 
 @app.post("/api/v1/inpaint/preprocessed")
 async def inpaint_preprocessed(req: PreprocessedInpaintRequest, request: Request) -> Response:
-    """Pre-processed inpainting endpoint for reduced Gateway CPU usage.
-
-    The caller (e.g. image-toolbox) is responsible for all preprocessing:
-    decoding, padding to mod-8, normalizing, and binarizing the mask.
-    Tensors must be serialized as raw float32 bytes and base64-encoded.
-
-    This endpoint skips all preprocessing on the Gateway side, which
-    significantly reduces CPU consumption under high concurrency.
-
-    Tensor format expected from caller::
-
-        import base64, numpy as np
-        # img_tensor shape: [1, 3, H_padded, W_padded], dtype=float32
-        payload = {
-            "image_tensor_b64": base64.b64encode(img_tensor.tobytes()).decode(),
-            "mask_tensor_b64":  base64.b64encode(mask_tensor.tobytes()).decode(),
-            "image_shape": list(img_tensor.shape),   # [1, 3, H, W]
-            "mask_shape":  list(mask_tensor.shape),  # [1, 1, H, W]
-            "original_height": orig_h,
-            "original_width":  orig_w,
-        }
-
-    """
+    """Pre-processed inpainting endpoint."""
     t_start = time.monotonic()
 
-    # Decode tensors from base64 bytes; this is lightweight I/O, no blocking concern.
     img_bytes = base64.b64decode(req.image_tensor_b64)
     mask_bytes = base64.b64decode(req.mask_tensor_b64)
 
@@ -190,7 +127,6 @@ async def inpaint_preprocessed(req: PreprocessedInpaintRequest, request: Request
     mask_tensor = np.frombuffer(
         mask_bytes, dtype=np.float32).reshape(req.mask_shape)
 
-    # Ensure arrays are writable (frombuffer returns read-only views).
     img_tensor = np.ascontiguousarray(img_tensor)
     mask_tensor = np.ascontiguousarray(mask_tensor)
 
@@ -205,11 +141,7 @@ async def inpaint_preprocessed(req: PreprocessedInpaintRequest, request: Request
 
 @app.get("/health")
 async def health() -> dict:
-    """Health check endpoint.
-
-    Returns backend service liveness and readiness status. Useful for
-    load balancer health probes and ``docker-compose`` ``healthcheck``.
-    """
+    """Health check endpoint."""
     try:
         client = _get_triton_client()
         live = client.is_server_live()
@@ -221,7 +153,6 @@ async def health() -> dict:
         )
     return {
         "status": "ok" if (live and ready) else "degraded",
-        "backend_live": live,
         "backend_ready": ready,
     }
 
@@ -229,4 +160,4 @@ async def health() -> dict:
 @app.get("/")
 async def root() -> dict:
     """Service info."""
-    return {"service": "lama-triton Gateway", "version": "1.0.0"}
+    return {"service": "lama-triton Gateway", "version": "2.1.0"}

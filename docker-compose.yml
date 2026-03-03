@@ -9,11 +9,11 @@ services:
       - ./models:/models
     command: >
       sh -c "
-      if [ ! -f /models/lama_pytorch/1/model.pt ]; then
-        echo 'Downloading LaMa weights...' &&
+      if [ ! -f /models/lama_onnx/1/model.onnx ]; then
+        echo 'Downloading LaMa ONNX weights...' &&
         apk add --no-cache wget &&
-        mkdir -p /models/lama_pytorch/1 &&
-        wget -O /models/lama_pytorch/1/model.pt https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt;
+        mkdir -p /models/lama_onnx/1 &&
+        wget -O /models/lama_onnx/1/model.onnx https://huggingface.co/Carve/LaMa-Demo-ONNX/resolve/main/lama_fp32.onnx;
       else
         echo 'LaMa weights already exist.';
       fi
@@ -60,7 +60,8 @@ services:
     container_name: lama-triton-gateway
     environment:
       - TRITON_URL=triton-engine:8001
-      - TRITON_MODEL_NAME=lama_pytorch
+      - TRITON_MODEL_NAME=lama_onnx
+      - USE_ENSEMBLE=false
     ports:
       - "8090:8080"
     depends_on:

@@ -1,0 +1,48 @@
+name: "lama_onnx"
+platform: "onnxruntime_onnx"
+max_batch_size: 8
+
+input [
+  {
+    name: "image"
+    data_type: TYPE_FP32
+    dims: [ 3, 512, 512 ]
+  },
+  {
+    name: "mask"
+    data_type: TYPE_FP32
+    dims: [ 1, 512, 512 ]
+  }
+]
+output [
+  {
+    name: "output"
+    data_type: TYPE_FP32
+    dims: [ 3, 512, 512 ]
+  }
+]
+
+instance_group [
+  {
+    count: 1
+    kind: KIND_GPU
+  }
+]
+
+optimization {
+  execution_accelerators {
+    gpu_execution_accelerator : [ {
+      name : "cuda"
+      parameters { key: "device_id" value: "0" }
+    } ]
+  }
+}
+
+parameters {
+  key: "execution_mode"
+  value: { string_value: "0" }  # ORT_SEQUENTIAL
+}
+parameters {
+  key: "intra_op_num_threads"
+  value: { string_value: "1" }
+}
