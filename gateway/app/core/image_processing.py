@@ -103,60 +103,72 @@ def pre_process(
     image: np.ndarray,
     mask: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, tuple[int, int]]:
-    """Prepare raw image and mask arrays for LaMa inference.
+    """Prepare raw image and mask arrays for ONNX (512x512) inference.
 
     Steps:
-    1. Pad both arrays so H and W are multiples of 8 (LaMa requirement).
+    1. Resize both to 512x512 (ONNX requirement).
     2. Normalize image pixels from [0, 255] to [0, 1].
-    3. Reshape image to ``[1, 3, H, W]`` (NCHW, channel-first).
-    4. Reshape mask to ``[1, 1, H, W]`` and binarize to {0, 1}.
+    3. Reshape image to [1, 3, 512, 512] (NCHW, channel-first).
+    4. Reshape mask to [1, 1, 512, 512] and binarize to {0, 1}.
 
     Args:
-        image: RGB image array of shape ``[H, W, 3]``, dtype ``uint8``.
-        mask:  Grayscale mask array of shape ``[H, W]``, dtype ``uint8``.
+        image: RGB image array of shape [H, W, 3], dtype uint8.
+        mask:  Grayscale mask array of shape [H, W], dtype uint8.
 
     Returns:
         Tuple of:
-        - ``img_tensor``:  Float32 array ``[1, 3, H_pad, W_pad]``, values in [0, 1].
-        - ``mask_tensor``: Float32 array ``[1, 1, H_pad, W_pad]``, values in {0, 1}.
-        - ``padded_shape``: ``(H_pad, W_pad)`` used for cropping in post-processing.
-
+        - img_tensor:  Float32 array [1, 3, 512, 512], values in [0, 1].
+        - mask_tensor: Float32 array [1, 1, 512, 512], values in {0, 1}.
+        - original_shape: (H, W) used for resizing back in post-processing.
     """
-    padded_image = _pad_to_modulo(image, 8)
-    padded_mask = _pad_to_modulo(mask, 8)
+    original_shape = image.shape[:2]
+
+    # 1. Resize to 512x512
+    img_resized = cv2.resize(image, (512, 512), interpolation=cv2.INTER_LINEAR)
+    mask_resized = cv2.resize(
+        mask, (512, 512), interpolation=cv2.INTER_NEAREST)
 
     # [H, W, 3] → [1, 3, H, W], normalize to [0, 1]
-    img_tensor = padded_image.transpose(2, 0, 1).astype(np.float32) / 255.0
-    img_tensor = np.expand_dims(img_tensor, axis=0)
+    img_tensor = img_resized.transpose(2, 0, 1).astype(np.float32) / 255.0
+    img_tensor = img_tensor[np.newaxis, ...]
 
     # [H, W] → [1, 1, H, W], binary {0, 1}
-    mask_tensor = padded_mask.astype(np.float32) / 255.0
-    mask_tensor = np.expand_dims(mask_tensor, axis=0)  # [1, H, W]
-    mask_tensor = np.expand_dims(mask_tensor, axis=0)  # [1, 1, H, W]
-    mask_tensor = (mask_tensor > 0).astype(np.float32)
+    mask_tensor = mask_resized.astype(np.float32) / 255.0
+    mask_tensor = mask_tensor[np.newaxis, np.newaxis, ...]
+    mask_tensor = (mask_tensor > 0.5).astype(np.float32)
 
-    return img_tensor, mask_tensor, padded_image.shape[:2]
+    return img_tensor, mask_tensor, original_shape
 
 
 def post_process(output_tensor: np.ndarray, original_shape: tuple[int, int]) -> np.ndarray:
     """Convert Triton output tensor back to a displayable BGR image.
 
     Args:
-        output_tensor:  Float32 array of shape ``[1, 3, H_pad, W_pad]``, values in [0, 1].
-        original_shape: ``(H, W)`` of the original image before padding.
+        output_tensor:  Float32 array of shape [1, 3, H_model, W_model].
+        original_shape: (H, W) of the original image before resizing.
 
     Returns:
-        ``np.ndarray`` of shape ``[H, W, 3]``, dtype ``uint8``, BGR channel order
-        (compatible with ``cv2.imwrite`` and the IOPaint response convention).
-
+        np.ndarray of shape [H, W, 3], dtype uint8, BGR channel order.
     """
-    # [1, 3, H, W] → [H, W, 3]
-    res = output_tensor[0].transpose(1, 2, 0)
-    res = np.clip(res * 255, 0, 255).astype(np.uint8)
+    # Remove batch dimension if present: [1, 3, H, W] → [3, H, W]
+    if output_tensor.ndim == 4:
+        res = output_tensor[0]
+    else:
+        res = output_tensor
 
-    # Crop back to original dimensions (remove padding).
+    # [3, H, W] → [H, W, 3]
+    res = res.transpose(1, 2, 0)
+
+    # Range detection: Some ONNX exports return [0, 255], others [0, 1]
+    if np.max(res) <= 1.5:
+        res = np.clip(res * 255, 0, 255).astype(np.uint8)
+    else:
+        res = np.clip(res, 0, 255).astype(np.uint8)
+
+    # Resize back to original dimensions (since we used Fixed Resize in pre-proc)
     h, w = original_shape
-    res = res[:h, :w, :]
+    if res.shape[0] != h or res.shape[1] != w:
+        res = cv2.resize(res, (w, h), interpolation=cv2.INTER_CUBIC)
 
     # Convert RGB → BGR for OpenCV / IOPaint compatibility.
     return cv2.cvtColor(res, cv2.COLOR_RGB2BGR)
